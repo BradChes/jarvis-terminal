@@ -1,0 +1,4 @@
+node_modules/
+.DS_Store
+# Generated per user by install.sh / npm run sync-rules
+copilot/skills/ticket-to-pr/copilot-ticket.sh

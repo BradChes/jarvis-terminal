@@ -1,0 +1,30 @@
+{
+  "name": "jarvis",
+  "version": "1.0.0",
+  "description": "JARVIS (Jira Automation & Review Validation Integration System): a terminal app that takes a ticket to a draft GitHub pull request with the ticket-to-pr Copilot workflow",
+  "author": "BradChes",
+  "license": "ISC",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "jarvis": "src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.mjs'",
+    "sync-rules": "node scripts/sync-rules.mjs",
+    "start": "node src/cli.mjs"
+  },
+  "dependencies": {
+    "@github/copilot-sdk": "^1.0.34",
+    "ink": "^8.0.0",
+    "ink-text-input": "^6.0.0",
+    "react": "^19.3.1",
+    "wrap-ansi": "^10.0.2"
+  },
+  "devDependencies": {
+    "ink-testing-library": "^4.0.0"
+  }
+}
