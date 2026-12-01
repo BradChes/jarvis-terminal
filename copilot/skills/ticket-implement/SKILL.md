@@ -1,6 +1,6 @@
 ---
 name: ticket-implement
-description: Implement an approved Jira plan one step at a time following modern-ios-engineer standards, pausing after each verified step for the user to review the staged change before committing it locally (no push), then drafting the PR description.
+description: 🛠️ Implement an approved Jira plan one step at a time following modern-ios-engineer standards, pausing after each verified step for the user to review the staged change before committing it locally (no push), then drafting the PR description.
 compatibility: Requires git and the modern-ios-engineer skill. Expects an approved plan from ticket-plan.
 ---
 

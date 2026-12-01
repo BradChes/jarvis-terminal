@@ -1,6 +1,6 @@
 ---
 name: ticket-plan
-description: Fetch a Jira ticket via twg CLI and produce a sequential, incremental iOS implementation plan, saved to <repo>/.jarvis/<TICKET-ID>/plan.md, without modifying the working tree.
+description: 📋 Fetch a Jira ticket via twg CLI and produce a sequential, incremental iOS implementation plan, saved to <repo>/.jarvis/<TICKET-ID>/plan.md, without modifying the working tree.
 compatibility: Requires twg CLI, the twg and twg-jira skills, and the modern-ios-engineer skill.
 ---
 

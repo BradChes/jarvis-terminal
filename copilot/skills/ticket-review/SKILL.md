@@ -1,6 +1,6 @@
 ---
 name: ticket-review
-description: Read-only AI review of a finished Jira branch before it is pushed. Checks the full diff against the plan's acceptance criteria and flags bugs, leftover debug code, and missing tests, writing findings to <repo>/.jarvis/<TICKET-ID>/review.md.
+description: 🔍 Read-only AI review of a finished Jira branch before it is pushed. Checks the full diff against the plan's acceptance criteria and flags bugs, leftover debug code, and missing tests, writing findings to <repo>/.jarvis/<TICKET-ID>/review.md.
 compatibility: Requires git. Expects the plan from ticket-plan and the commits from ticket-implement. Optionally uses the modern-ios-engineer skill.
 ---
 

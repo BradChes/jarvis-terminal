@@ -1,6 +1,6 @@
 ---
 name: ticket-test
-description: Manual-style testing of a finished Jira branch in the iOS Simulator using only Xcode's tools (xcodebuild, XCUITest, simctl). Checks each acceptance criterion by driving the real app, takes screenshots, and writes pass / fail / not-tested results to <repo>/.jarvis/<TICKET-ID>/test.md. Never changes the app's code.
+description: 🧪 Manual-style testing of a finished Jira branch in the iOS Simulator using only Xcode's tools (xcodebuild, XCUITest, simctl). Checks each acceptance criterion by driving the real app, takes screenshots, and writes pass / fail / not-tested results to <repo>/.jarvis/<TICKET-ID>/test.md. Never changes the app's code.
 compatibility: Requires Xcode (xcodebuild, xcrun simctl, xcresulttool). Expects the plan from ticket-plan. Uses the test-driver Xcode project shipped in this skill's driver/ folder.
 ---
 
@@ -26,9 +26,12 @@ When asked to test Jira ticket `<TICKET-ID>`:
 ## 2. Build, install and launch the app
 ```bash
 mkdir -p "$WORK/screens"
-xcodebuild build -scheme <scheme> [-workspace <x>.xcworkspace | -project <x>.xcodeproj] -destination id=<UDID> -derivedDataPath "$WORK/build" -quiet
-find "$WORK/build/Build/Products" -maxdepth 2 -name '*.app' -path '*iphonesimulator*'    # the app (not a *Tests* runner)
-/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "<app>/Info.plist"
+# Build into Xcode's normal DerivedData (no -derivedDataPath): incremental, shared with Xcode, nothing large in .jarvis.
+xcodebuild build -scheme <scheme> [-workspace <x>.xcworkspace | -project <x>.xcodeproj] -destination id=<UDID> -quiet
+# Where the app was built, and its bundle ID (the app target, not a test runner):
+xcodebuild -showBuildSettings -json -scheme <scheme> [-workspace … | -project …] -destination id=<UDID> \
+  | jq -r '.[] | .buildSettings | select(.WRAPPER_EXTENSION == "app") | "\(.BUILT_PRODUCTS_DIR)/\(.FULL_PRODUCT_NAME) \(.PRODUCT_BUNDLE_IDENTIFIER)"'
+/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "<app>/Info.plist"   # confirm the bundle ID
 xcrun simctl boot <UDID>          # ignore "already booted"; remember whether you booted it
 xcrun simctl bootstatus <UDID> -b
 xcrun simctl install <UDID> "<app>"
@@ -37,7 +40,7 @@ xcrun simctl status_bar <UDID> override --time 9:41 --batteryState charged --bat
 If the build fails, **stop**: write a report whose result is "Not tested: the app didn't build", with the error, and finish.
 
 ## 3. Write the UI tests (XCUITest, driving the real app by bundle ID)
-- Copy the driver once: `test -d "$WORK/driver" || cp -R "$DRIVER_TEMPLATE" "$WORK/driver"`.
+- Copy the driver once: `test -d "$WORK/driver" || cp -R "$DRIVER_TEMPLATE" "$WORK/driver"` (it's a few KB; its build goes in a shared folder, below).
 - Write `$WORK/driver/JarvisDriverUITests/Target.swift` with the file-creation tool:
   ```swift
   enum JarvisTarget { static let bundleID = "<app bundle id>" }
@@ -53,10 +56,11 @@ If the build fails, **stop**: write a report whose result is "Not tested: the ap
 
 ## 4. Run the tests and collect evidence
 ```bash
-cd "$WORK/driver" && xcodebuild test -project JarvisDriver.xcodeproj -scheme JarvisDriver -destination id=<UDID> -derivedDataPath "$WORK/driver-build" -resultBundlePath "$WORK/results-<n>.xcresult"
+cd "$WORK/driver" && xcodebuild test -project JarvisDriver.xcodeproj -scheme JarvisDriver -destination id=<UDID> -derivedDataPath ~/.copilot/jarvis/driver-build -resultBundlePath "$WORK/results-<n>.xcresult"
 xcrun xcresulttool export attachments --path "$WORK/results-<n>.xcresult" --output-path "$WORK/attachments-<n>"
 ```
-- Use a new `<n>` for each run, because a result bundle path can't be reused.
+- Use a new `<n>` for each run, because a result bundle path can't be reused. (Jarvis deletes older runs' results afterwards; your screenshots in `screens/` are kept.)
+- The driver's build folder `~/.copilot/jarvis/driver-build` is shared by every ticket and reused, so only `CriteriaTests.swift` is recompiled.
 - `attachments-<n>/manifest.json` maps each test to its files. List the screenshots with `jq`:
   ```bash
   jq -r '.[] | .testIdentifier as $t | .attachments[] | select(.exportedFileName | endswith(".png")) | "\(.exportedFileName) \(.suggestedHumanReadableName) \($t)"' "$WORK/attachments-<n>/manifest.json"

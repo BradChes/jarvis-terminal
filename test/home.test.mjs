@@ -58,7 +58,8 @@ async function type(ui, text) {
 
 test("parseTicketCommand reads a ticket key and its options", () => {
   assert.deepEqual(parseTicketCommand("proj-12 --quick --no-review --repo ~/x"),
-    { ticket: "PROJ-12", quick: true, fresh: false, review: false, repo: "~/x" });
+    { ticket: "PROJ-12", quick: true, fresh: false, review: false, test: undefined, repo: "~/x" });
+  assert.equal(parseTicketCommand("PROJ-1 --no-test").test, false);
   assert.equal(parseTicketCommand("/help"), null);
   assert.equal(parseTicketCommand("hello"), null);
 });
@@ -76,8 +77,8 @@ test("home lists tickets from every repo; Enter opens the selected one in its re
     await tick();
     const home = ui.lastFrame();
     assert.ok(home.indexOf("PROJ-1") < home.indexOf("WEB-9"), "newest first");
-    assert.match(home, /PROJ-1\s+ios-app\s+step 2\/4 ready for review/);
-    assert.match(home, /WEB-9\s+web-app\s+done · https:\/\/pr\/9/);
+    assert.match(home, /PROJ-1\s+ios-app\s+🛠️ step 2\/4 ready for review/);
+    assert.match(home, /WEB-9\s+web-app\s+🚀 PR open · waiting for merge/);
 
     ui.stdin.write(DOWN);
     await tick();
@@ -223,13 +224,39 @@ test("a permission request from a ticket you're not looking at waits until you o
     engine.pendingPermissions = [prompt];
     engine.emit("permission", prompt);
     await tick();
-    assert.match(ui.lastFrame(), /PROJ-1 needs your permission: python3 x\.py/);
+    assert.match(ui.lastFrame(), /PROJ-1: the AI needs your permission: python3 x\.py/);
 
     await type(ui, "PROJ-1");
     assert.match(ui.lastFrame(), /Permission needed/);
     ui.stdin.write("y");
     await tick();
     assert.deepEqual(answers, ["once"]);
+  } finally {
+    ui.unmount();
+  }
+});
+
+test("the home screen spots merged PRs in the background and /cleanup cleans up that ticket", async () => {
+  const services = fakeServices({
+    runs: [run("PROJ-4", "/r/ios-app", { phase: "awaiting-merge", gate: null, pr: { number: 9 } })],
+    known: { "PROJ-4": "/r/ios-app" },
+  });
+  services.refreshPr = async (state) => ({ ...state, phase: "merged", gate: GATES.cleanup });
+  const { ui } = mount(services);
+  try {
+    await tick(80);
+    assert.match(ui.lastFrame(), /🔀 PROJ-4 merged\. Open it or type \/cleanup PROJ-4 to 🧹 clean up/);
+    await type(ui, "/cleanup proj-4");
+    await tick(80);
+    const engine = services.created[0];
+    assert.ok(engine, "the ticket is opened");
+    assert.deepEqual(engine.calls.map((c) => c[0]), ["checkMerge"], "not merged according to the engine, so nothing is removed");
+    engine.state = { ...engine.state, gate: GATES.cleanup, phase: "merged" };
+    ui.stdin.write("\u001B"); // back to the home screen
+    await tick(100);
+    await type(ui, "/cleanup PROJ-4");
+    await tick(80);
+    assert.deepEqual(engine.calls.at(-1), ["cleanUp"]);
   } finally {
     ui.unmount();
   }

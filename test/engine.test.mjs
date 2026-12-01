@@ -21,8 +21,25 @@ function makeRepo() {
   return repo;
 }
 
+/** A stand-in for GitHub: each prStatus call returns the next queued status (the last one repeats). */
+function fakeGithub(statuses) {
+  const calls = [];
+  return {
+    calls,
+    async prStatus(repo, number) {
+      calls.push(number);
+      return statuses.length > 1 ? statuses.shift() : statuses[0];
+    },
+  };
+}
+const pr = (state, reviews = [], extra = {}) => ({ number: 7, url: "https://example/pull/7", state, author: "me", mergedAt: null, headRefOid: "abc", reviews, ...extra });
+const review = (author, minutesFromNow = 1) => ({ author, state: "COMMENTED", submittedAt: new Date(Date.now() + minutesFromNow * 60_000).toISOString() });
+const fast = { pollMs: 0, sleep: async () => {} };
+
 /** Simulates the real agents closely enough to exercise every gate. */
-function scriptFor(repo) {
+function scriptFor(repo, seen = {}) {
+  let testerStarted;
+  const testerRunning = new Promise((resolve) => { testerStarted = resolve; });
   const stage = (n) => { writeFileSync(join(repo, `step${n}.txt`), `step ${n}\n`); sh(repo, "add", `step${n}.txt`); };
   const commit = (n) => sh(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", `T-1: Step ${n}`);
   return async (agent, prompt, session) => {
@@ -53,6 +70,8 @@ function scriptFor(repo) {
       }
     }
     if (agent === "ticket-reviewer") {
+      // If the checks ran one after the other, the tester would not have started yet.
+      seen.testerRanAlongside = await Promise.race([testerRunning.then(() => true), new Promise((r) => setTimeout(() => r(false), 300))]);
       writeFileSync(join(repo, ".jarvis", "T-1", "review.md"), "# AI review: T-1\n**Verdict:** Needs changes\n");
       return `Review: 1 must-fix${status({ phase: "review", verdict: "needs-changes", mustFix: 1, shouldConsider: 2, reviewFile: null })}`;
     }
@@ -61,15 +80,31 @@ function scriptFor(repo) {
       return `Fixed review findings${status({ phase: "implement", state: "awaiting-review", step: 3, totalSteps: 3 })}`;
     }
     if (agent === "ticket-tester") {
+      testerStarted();
+      await new Promise((r) => setTimeout(r, 20));
       writeFileSync(join(repo, ".jarvis", "T-1", "test.md"), "# Manual test: T-1\n**Result:** 2 passed · 1 failed · 0 not tested\n");
-      return `Tested${status({ phase: "test", passed: 2, failed: 1, notTested: 0, reportFile: null })}`;
+      return `Tested${status({ phase: "test", passed: 2, failed: 1, notTested: 0, reportFile: null, bundleId: "com.example.app", simulator: "SIM-1" })}`;
     }
     if (agent === "ticket-implementer" && prompt.includes("manual test report")) {
       stage(4);
       return `Fixed${status({ phase: "implement", state: "awaiting-review", step: 4, totalSteps: 4 })}`;
     }
     if (agent === "ticket-pr-publisher") {
-      return `Opened${status({ phase: "publish", state: "done", prUrl: "https://example/pr/1", todos: 1 })}`;
+      return `Opened${status({ phase: "publish", state: "done", prUrl: "https://example/pull/7", prNumber: 7, copilotRequested: true, todos: 0 })}`;
+    }
+    if (agent === "ticket-responder") {
+      const round = Number(prompt.match(/round (\d+)/)?.[1]);
+      if (prompt.includes("Mode: triage")) {
+        const comments = seen.noComments ? 0 : 3;
+        return `Triaged round ${round}${status({ phase: "respond", state: "triaged", comments, fix: 2, decline: 1, replied: 0, commit: null, rerequested: false })}`;
+      }
+      if (prompt.includes("Mode: revise")) {
+        return `Revised${status({ phase: "respond", state: "triaged", comments: 3, fix: 1, decline: 2, replied: 0, commit: null, rerequested: false })}`;
+      }
+      if (prompt.includes("Mode: act")) {
+        const rerequest = prompt.includes("Then request a new review from Copilot");
+        return `Applied round ${round}${status({ phase: "respond", state: "applied", comments: 3, fix: 2, decline: 1, replied: 3, commit: "f00d", rerequested: rerequest })}`;
+      }
     }
     throw new Error(`unexpected turn ${agent}: ${prompt}`);
   };
@@ -83,63 +118,97 @@ test("parseStatus extracts the trailing status line and strips it", () => {
   assert.equal(parseStatus("JARVIS_STATUS: {broken").status, null);
 });
 
-test("runs plan → per-step review → final review → publish, with permissions and persisted state", async () => {
+test("runs plan → steps → 🔍+🧪 checks in parallel → final check → ready PR → 💬 two feedback rounds → merge → 🧹 clean-up", async () => {
   const repo = makeRepo();
-  const client = new FakeClient(scriptFor(repo));
-  const engine = new Orchestrator({ client, rules, ticket: "T-1", repo, quick: true });
+  const seen = {};
+  const client = new FakeClient(scriptFor(repo, seen));
+  const github = fakeGithub([
+    pr("OPEN"), pr("OPEN", [review("copilot-pull-request-reviewer")]),      // round 1: nothing yet, then Copilot's review
+    pr("OPEN", [review("me", 2)]),                                               // round 2: the responder's own replies count as a review by the PR author
+    pr("OPEN", [review("me", 2), review("copilot-pull-request-reviewer", 2), review("alice", 3)]), // then newer reviews from Copilot and a person
+    pr("OPEN", [review("alice", 3)]),                                             // merge check after the rounds
+    pr("MERGED", [], { headRefOid: "abc", mergedAt: "2026-12-01T10:00:00Z" }),
+  ]);
+  const simctlCalls = [];
+  const engine = new Orchestrator({
+    client, rules, ticket: "T-1", repo, quick: true, github, ...fast,
+    cleanupDeps: { simctl: (args) => { simctlCalls.push(args.join(" ")); return args[0] === "list" ? JSON.stringify({ devices: {} }) : ""; } },
+  });
   const asked = [];
-  engine.on("permission", (p) => { asked.push(p.text); p.respond("once"); });
+  engine.on("permission", (p) => { asked.push(`${p.agent}: ${p.text}`); p.respond("once"); });
 
   await engine.start();
   assert.equal(engine.state.gate, GATES.plan);
   assert.equal(engine.state.branch, "feat/T-1/thing");
-  assert.equal(engine.state.totalSteps, 2);
   assert.equal(client.log[0].agent, "ticket-planner-lite");
   assert.equal(client.log[0].cwd, repo);
 
   await engine.approvePlan();
   assert.equal(engine.state.gate, GATES.step);
-  assert.equal(engine.state.step, 1);
   assert.match(client.log[1].prompt, /Instruction: start\./);
   const d = client.sessions[1].decisions;
   assert.equal(d.denied.kind, "reject");
   assert.equal(d.asked.kind, "approve-once");
   assert.equal(d.allowed.kind, "approve-once");
-  assert.deepEqual(asked, ["python3 tool.py"]);
+  assert.deepEqual(asked, ["ticket-implementer: python3 tool.py"], "permission prompts say which agent is asking");
 
   await engine.approveStep();
-  assert.equal(engine.state.step, 2);
   await engine.reviseStep("rename the file");
   assert.match(client.log.at(-1).prompt, /revise step 2: rename the file/);
-  assert.equal(engine.state.gate, GATES.step);
 
   await engine.approveStep();
   assert.equal(engine.state.gate, GATES.final, "inferred from the PR draft when the status line is missing");
-  assert.equal(client.log.at(-1).agent, "ticket-reviewer", "the AI review runs automatically before the final gate");
-  assert.match(client.log.at(-1).prompt, /T-1\/review\.md/);
+  assert.equal(seen.testerRanAlongside, true, "the reviewer and tester ran at the same time");
+  assert.deepEqual(client.log.slice(-2).map((l) => l.agent).sort(), ["ticket-reviewer", "ticket-tester"]);
+  assert.deepEqual(engine.state.jobs, { review: "done", test: "done" });
   assert.deepEqual(engine.state.review, { verdict: "needs-changes", mustFix: 1, shouldConsider: 2 });
-  assert.match(engine.state.lastMessage, /^Review: 1 must-fix[\s\S]*Implementer summary[\s\S]*All done/);
-  assert.equal(sh(repo, "log", "--oneline", "origin/main..HEAD").split("\n").length, 2);
+  assert.deepEqual(engine.state.test, { passed: 2, failed: 1, notTested: 0 });
+  assert.deepEqual(engine.state.testTarget, { bundleId: "com.example.app", simulator: "SIM-1" });
+  assert.match(engine.state.lastMessage, /AI review[\s\S]*Review: 1 must-fix[\s\S]*Manual test[\s\S]*Tested[\s\S]*Implementer summary[\s\S]*All done/);
 
   await engine.carryOn();
-  assert.equal(engine.state.phase, "done");
-  assert.equal(engine.state.prUrl, "https://example/pr/1");
+  assert.match(client.log.find((l) => l.agent === "ticket-pr-publisher").prompt, /ready for review \(not a draft\), with Copilot requested/);
+  // Round 1 → feedback gate.
+  assert.equal(engine.state.gate, GATES.feedback);
+  assert.deepEqual(engine.state.pr, { number: 7, url: "https://example/pull/7" });
+  assert.equal(engine.state.round, 1);
+  assert.deepEqual(engine.state.feedback, { comments: 3, fix: 2, decline: 1 });
+  assert.match(client.log.at(-1).prompt, /Mode: triage/);
+  assert.ok(!client.log.some((l) => /Mode: act/.test(l.prompt)), "nothing is pushed or replied before approval");
+
+  await engine.reviseFeedback("decline #2 too");
+  assert.match(client.log.at(-1).prompt, /Mode: revise[\s\S]*decline #2 too/);
+  assert.equal(engine.state.gate, GATES.feedback);
+
+  await engine.approveFeedback();
+  assert.match(client.log.find((l) => /Mode: act/.test(l.prompt)).prompt, /Then request a new review from Copilot/);
+  // Round 2: a newer review arrives → triage → gate again.
+  assert.equal(engine.state.round, 2);
+  assert.equal(engine.state.gate, GATES.feedback);
+  assert.deepEqual(engine.state.reviewers, ["copilot-pull-request-reviewer", "alice"], "the PR author's own replies don't start a round");
+  await engine.approveFeedback();
+  assert.match(client.log.at(-1).prompt, /Do not request another Copilot review \(round limit of 2 reached\)/);
+  assert.equal(engine.state.phase, "awaiting-merge");
+
+  await engine.checkMerge();
+  assert.equal(engine.state.phase, "merged");
+  assert.equal(engine.state.gate, GATES.cleanup);
   assert.equal(engine.state.usage.calls, client.log.length);
-  assert.deepEqual(client.log.map((l) => l.agent), [
-    "ticket-planner-lite", "ticket-implementer", "ticket-implementer", "ticket-implementer", "ticket-implementer", "ticket-reviewer", "ticket-pr-publisher",
-  ]);
   assert.ok(new Set(client.log.map((l) => l.sessionId)).size === client.log.length, "fresh session per turn");
 
-  const saved = loadState(repo, "T-1");
-  assert.equal(saved.phase, "done");
-  assert.equal(saved.sessions.length, 7);
+  writeFileSync(join(repo, ".jarvis", "T-1", "big.bin"), "x".repeat(1000));
+  await engine.cleanUp();
+  assert.equal(engine.state.phase, "cleaned");
+  assert.ok(!existsSync(join(repo, ".jarvis", "T-1", "big.bin")), "generated files removed");
+  assert.ok(existsSync(join(repo, ".jarvis", "T-1", "review.md")) && existsSync(join(repo, ".jarvis", "T-1", "jarvis.json")), "notes kept");
+  assert.deepEqual(simctlCalls, ["list devices -j"], "simulator gone, so nothing to uninstall");
   assert.equal(sh(repo, "status", "--porcelain"), "", ".jarvis state is git-ignored");
 });
 
-test("'fix review findings' sends the review file to the implementer; --no-review goes straight to the final gate", async () => {
+test("'f' sends both the review and the failed tests to the implementer; --no-review --no-test go straight to the final gate", async () => {
   const repo = makeRepo();
   const client = new FakeClient(scriptFor(repo));
-  const engine = new Orchestrator({ client, rules, ticket: "T-1", repo });
+  const engine = new Orchestrator({ client, rules, ticket: "T-1", repo, ...fast });
   engine.on("permission", (p) => p.respond("once"));
   await engine.start();
   await engine.approvePlan();
@@ -147,22 +216,63 @@ test("'fix review findings' sends the review file to the implementer; --no-revie
   await engine.approveStep();
   assert.equal(engine.state.gate, GATES.final);
   await engine.fixReviewFindings();
+  const prompt = client.log.at(-1).prompt;
   assert.equal(client.log.at(-1).agent, "ticket-implementer");
-  assert.match(client.log.at(-1).prompt, /address the findings in the AI review .*T-1\/review\.md/);
+  assert.match(prompt, /findings in the AI review .*T-1\/review\.md/);
+  assert.match(prompt, /failed acceptance criteria in the manual test report .*T-1\/test\.md/);
   assert.equal(engine.state.gate, GATES.step);
-  assert.equal(engine.state.step, 3);
 
   const repo2 = makeRepo();
   const client2 = new FakeClient(scriptFor(repo2));
-  const noReview = new Orchestrator({ client: client2, rules, ticket: "T-1", repo: repo2, review: false });
-  noReview.on("permission", (p) => p.respond("once"));
-  await noReview.start();
-  await noReview.approvePlan();
-  await noReview.approveStep();
-  await noReview.approveStep();
-  assert.equal(noReview.state.gate, GATES.final);
-  assert.ok(!client2.log.some((l) => l.agent === "ticket-reviewer"));
-  await assert.rejects(() => noReview.fixReviewFindings(), /no AI review/);
+  const none = new Orchestrator({ client: client2, rules, ticket: "T-1", repo: repo2, review: false, test: false });
+  none.on("permission", (p) => p.respond("once"));
+  await none.start();
+  await none.approvePlan();
+  await none.approveStep();
+  await none.approveStep();
+  assert.equal(none.state.gate, GATES.final);
+  assert.ok(!client2.log.some((l) => l.agent === "ticket-reviewer" || l.agent === "ticket-tester"));
+  await assert.rejects(() => none.fixReviewFindings(), /no AI review findings or test failures/);
+  await none.rerunCheck("test");
+  assert.equal(client2.log.at(-1).agent, "ticket-tester", "t runs the test on demand");
+  assert.equal(none.state.gate, GATES.final);
+});
+
+test("resuming re-runs only the check that didn't finish", async () => {
+  const repo = makeRepo();
+  const first = new Orchestrator({ client: new FakeClient(scriptFor(repo)), rules, ticket: "T-1", repo });
+  saveState(repo, {
+    ...first.state, phase: "check", busy: true, jobs: { review: "done", test: "running" },
+    review: { verdict: "looks-good", mustFix: 0, shouldConsider: 0 }, reviewMessage: "Earlier review",
+    pending: { phase: "check", label: "check", kinds: ["test"] },
+  });
+  const client = new FakeClient(scriptFor(repo));
+  const resumed = new Orchestrator({ client, rules, ticket: "T-1", repo });
+  await resumed.start();
+  assert.deepEqual(client.log.map((l) => l.agent), ["ticket-tester"]);
+  assert.equal(resumed.state.gate, GATES.final);
+  assert.match(resumed.state.lastMessage, /Earlier review[\s\S]*Tested/);
+});
+
+test("no review in time: keep waiting or stop; no comments skips the gate; a closed PR offers clean-up but keeps the branch", async () => {
+  const repo = makeRepo();
+  const github = fakeGithub([pr("OPEN")]);
+  const engine = new Orchestrator({ client: new FakeClient(scriptFor(repo)), rules, ticket: "T-1", repo, github, ...fast, reviewWaitMs: 0 });
+  engine.update({ phase: "awaiting-review", pr: { number: 7 }, round: 1, roundStartedAt: new Date().toISOString(), branch: "feat/T-1/thing" });
+  await engine.waitForReview();
+  assert.equal(engine.state.gate, GATES.reviewTimeout);
+  await engine.skipFeedback();
+  assert.equal(engine.state.phase, "awaiting-merge");
+
+  const seen = { noComments: true };
+  const github2 = fakeGithub([pr("OPEN", [review("copilot-pull-request-reviewer")]), pr("CLOSED")]);
+  const quiet = new Orchestrator({ client: new FakeClient(scriptFor(repo, seen)), rules, ticket: "T-2", repo, github: github2, ...fast });
+  quiet.update({ phase: "awaiting-review", pr: { number: 7 }, round: 1, roundStartedAt: new Date().toISOString(), branch: "feat/T-1/thing" });
+  await quiet.waitForReview();
+  assert.equal(quiet.state.phase, "closed", "no comments → straight on to watching for the merge, which finds it closed");
+  assert.equal(quiet.state.gate, GATES.cleanup);
+  const results = await quiet.cleanUp();
+  assert.match(results.find((r) => r.step === "branch").detail, /kept .*wasn't merged/);
 });
 
 test("permission requests stay queued on the engine until answered, so a screen opened later can show them", async () => {
@@ -176,32 +286,6 @@ test("permission requests stay queued on the engine until answered, so a screen 
   engine.pendingPermissions[0].respond("once");
   assert.equal((await decision).kind, "approve-once");
   assert.equal(engine.pendingPermissions.length, 0);
-});
-
-test("manual test runs only when asked at the final gate, returns there with results, and 'fix' includes its failures", async () => {
-  const repo = makeRepo();
-  const client = new FakeClient(scriptFor(repo));
-  const engine = new Orchestrator({ client, rules, ticket: "T-1", repo, review: false });
-  engine.on("permission", (p) => p.respond("once"));
-  await engine.start();
-  await assert.rejects(() => engine.runManualTest(), /Not at final-review/);
-  await engine.approvePlan();
-  await engine.approveStep();
-  await engine.approveStep();
-  assert.equal(engine.state.gate, GATES.final);
-  assert.ok(!client.log.some((l) => l.agent === "ticket-tester"), "never runs unless asked");
-
-  await engine.runManualTest();
-  assert.equal(client.log.at(-1).agent, "ticket-tester");
-  assert.match(client.log.at(-1).prompt, /T-1\/test\.md/);
-  assert.equal(engine.state.gate, GATES.final);
-  assert.deepEqual(engine.state.test, { passed: 2, failed: 1, notTested: 0 });
-  assert.match(engine.state.lastMessage, /^Tested[\s\S]*AI review & implementer summary[\s\S]*All done/);
-
-  await engine.fixReviewFindings();
-  assert.match(client.log.at(-1).prompt, /failed acceptance criteria in the manual test report .*T-1\/test\.md/);
-  assert.doesNotMatch(client.log.at(-1).prompt, /AI review/, "no review was run, so only the test failures are sent");
-  assert.equal(engine.state.gate, GATES.step);
 });
 
 test("gate actions are rejected at the wrong gate", async () => {

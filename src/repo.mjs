@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 const git = (repo, args) => {
@@ -19,14 +19,35 @@ export const reviewPath = (repo, ticket) => join(ticketDir(repo, ticket), "revie
 export const testReportPath = (repo, ticket) => join(ticketDir(repo, ticket), "test.md");
 export const testDir = (repo, ticket) => join(ticketDir(repo, ticket), "test");
 export const statePath = (repo, ticket) => join(ticketDir(repo, ticket), "jarvis.json");
+export const feedbackPath = (repo, ticket) => join(ticketDir(repo, ticket), "feedback.md");
+
+/**
+ * Keep the tester's working folder small: only the latest results-<n>.xcresult and attachments-<n> are kept,
+ * and build folders (from older versions of the tester) are removed. Screenshots in screens/ are kept.
+ */
+export function pruneTestRuns(repo, ticket) {
+  const dir = testDir(repo, ticket);
+  if (!existsSync(dir)) return;
+  const names = readdirSync(dir);
+  const runs = names.map((n) => Number(n.match(/^(?:results|attachments)-(\d+)/)?.[1])).filter(Boolean);
+  const latest = Math.max(0, ...runs);
+  for (const name of names) {
+    const n = Number(name.match(/^(?:results|attachments)-(\d+)/)?.[1]);
+    if ((n && n !== latest) || name === "build" || name === "driver-build") rmSync(join(dir, name), { recursive: true, force: true });
+  }
+}
 
 export const isGitRepo = (repo) => git(repo, ["rev-parse", "--is-inside-work-tree"]) === "true";
 /** Top folder of the repo containing `path`, or null if it isn't in a git repo. */
 export const repoRoot = (path) => git(path, ["rev-parse", "--show-toplevel"]);
 
 /** Make sure <repo>/.jarvis exists and is ignored by git (global ignore or the repo's info/exclude). */
+const ignoredRepos = new Set(); // repos already checked this run, so saving progress doesn't start git every time
+
 export function ensureNotesDir(repo) {
   mkdirSync(notesDir(repo), { recursive: true });
+  if (ignoredRepos.has(repo)) return;
+  ignoredRepos.add(repo);
   if (git(repo, ["check-ignore", "-q", ".jarvis/x"]) === null) {
     const common = git(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     if (common) {

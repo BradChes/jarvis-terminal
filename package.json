@@ -1,7 +1,7 @@
 {
   "name": "jarvis",
   "version": "1.0.0",
-  "description": "JARVIS (Jira Automation & Review Validation Integration System): a terminal app that takes a ticket to a draft GitHub pull request with the ticket-to-pr Copilot workflow",
+  "description": "JARVIS (Jira Automation & Review Validation Integration System): a terminal app that takes a ticket to a reviewed GitHub pull request with the ticket-to-pr Copilot workflow",
   "author": "BradChes",
   "license": "ISC",
   "private": true,

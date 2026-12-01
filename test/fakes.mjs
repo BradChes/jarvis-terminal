@@ -60,7 +60,8 @@ export class FakeEngine extends EventEmitter {
     };
     this.pendingPermissions = [];
     this.started = 0;
-    for (const m of ["approvePlan", "revisePlan", "approveStep", "reviseStep", "runRest", "reviseFinal", "carryOn", "fixReviewFindings", "runManualTest", "retry", "respond"]) {
+    for (const m of ["approvePlan", "revisePlan", "approveStep", "reviseStep", "runRest", "reviseFinal", "carryOn", "fixReviewFindings", "runManualTest", "rerunCheck", "retry", "respond",
+      "approveFeedback", "reviseFeedback", "skipFeedback", "keepWaiting", "cleanUp", "checkMerge"]) {
       this[m] = async (...a) => { this.calls.push([m, ...a]); };
     }
   }
@@ -70,5 +71,7 @@ export class FakeEngine extends EventEmitter {
   emit(name, payload) { if (name === "activity") this._log = [...(this._log ?? []), payload]; return super.emit(name, payload); }
   planText() { return "# Plan\n1. Do it"; }
   prDraftText() { return null; }
+  feedbackText() { return "# PR feedback: T-1\n## 1. 🤖 Copilot · a.swift:1"; }
+  cleanupSummary() { return "• Remove 12.0 MB of generated files: test"; }
 }
 

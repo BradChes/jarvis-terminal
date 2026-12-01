@@ -31,6 +31,20 @@ test("shared rules: allow, deny and ask decisions", () => {
   assert.equal(decide("xcrun simctl erase all"), "deny");
   assert.equal(decide("xcrun simctl delete ABC"), "deny");
   assert.equal(decide("/usr/libexec/PlistBuddy -c 'Set :X 1' Info.plist"), "ask", "only Print is allowed");
+  // Publishing a ready PR and responding to review comments
+  assert.equal(decide("gh pr create --base main --title T --body-file b.md --reviewer @copilot"), "allow");
+  assert.equal(decide("gh pr edit 7 --add-reviewer @copilot"), "allow");
+  assert.equal(decide("gh pr edit 7 --add-reviewer someone"), "ask");
+  assert.equal(decide("gh api repos/o/r/pulls/7/comments --paginate"), "allow");
+  assert.equal(decide("gh api repos/o/r/pulls/7/comments -X POST -f body=x"), "ask", "only reads, and replies to existing comments");
+  assert.equal(decide("gh api repos/o/r/pulls/7/comments/99/replies -F body=@reply.md"), "allow");
+  assert.equal(decide("gh api graphql -f query='mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}' -F id=PRRT_1"), "allow");
+  assert.equal(decide("gh api graphql -f query='mutation{deleteRepository(input:{})}'"), "ask");
+  assert.equal(decide("git push"), "allow");
+  for (const blocked of ["gh pr merge 7 --squash", "gh pr close 7", "gh pr ready 7 --undo", "git push --force-with-lease",
+    "git push origin +main", "git push --delete origin x", "git branch -D feat/x", "gh api -X DELETE repos/o/r/pulls/comments/1"]) {
+    assert.equal(decide(blocked), "deny", blocked);
+  }
   assert.equal(decide(`${homedir()}/.copilot/skills/ticket-to-pr/announce.sh "hi"`), "allow");
 });
 

@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { GATES } from "../engine.mjs";
 import { stagedDiff, commitsAhead, testDir } from "../repo.mjs";
+import { agentIcon, agentTag, icon, iconSp } from "../identity.mjs";
 
 const h = React.createElement;
 const ANNOUNCE = join(homedir(), ".copilot/skills/ticket-to-pr/announce.sh");
@@ -19,7 +20,10 @@ const ACTIVITY_ICON = { tool: ["→", "cyan"], allow: ["✔", "green"], deny: ["
 const GATE_KEYS = {
   [GATES.plan]: [["a", "approve plan"], ["r", "request changes"]],
   [GATES.step]: [["a", "approve & commit step"], ["r", "revise step"], ["s", "run the rest without review"], ["d", "show changes"]],
-  [GATES.final]: [["c", "carry on: push & open draft PR"], ["t", "manual test in simulator"], ["r", "request changes"], ["d", "commits"], ["o", "open PR draft"]],
+  [GATES.final]: [["c", "carry on: push & open PR for review"], ["t", "re-run test"], ["v", "re-run review"], ["r", "request changes"], ["d", "commits"], ["o", "open PR description"]],
+  [GATES.reviewTimeout]: [["w", "keep waiting"], ["s", "stop waiting (watch for the merge)"]],
+  [GATES.feedback]: [["a", "approve: fix, push & reply"], ["r", "change the plan"], ["d", "show comments & plan"], ["s", "leave unanswered"]],
+  [GATES.cleanup]: [["c", "clean up"]],
   stopped: [["t", "retry"], ["r", "reply with guidance"]],
   error: [["t", "retry"], ["r", "reply with guidance"]],
 };
@@ -30,18 +34,31 @@ export const wrapLines = (text, width) =>
 
 export const testSummary = (test) => {
   if (!test) return "";
-  if (test.passed == null && test.failed == null) return " · 🧪 manual test ready";
+  if (test.passed == null && test.failed == null) return ` · ${iconSp("test")}test report ready`;
   const parts = [`${test.passed ?? 0} passed`, test.failed ? `${test.failed} failed` : null, test.notTested ? `${test.notTested} not tested` : null];
-  return ` · ${test.failed ? "⚠️ " : ""}🧪 ${parts.filter(Boolean).join(", ")}`;
+  return ` · ${test.failed ? iconSp("warn") : ""}${iconSp("test")}${parts.filter(Boolean).join(", ")}`;
 };
 
 export const reviewSummary = (review) => {
   if (!review) return "";
-  if (review.mustFix == null && review.shouldConsider == null) return " · AI review ready";
-  if (review.mustFix) return ` · ⚠️ AI review: ${review.mustFix} must-fix`;
-  if (review.shouldConsider) return ` · AI review: ${review.shouldConsider} suggestion(s)`;
-  return " · ✔ AI review looks good";
+  if (review.mustFix == null && review.shouldConsider == null) return ` · ${iconSp("review")}review ready`;
+  if (review.mustFix) return ` · ${iconSp("warn")}${iconSp("review")}${review.mustFix} must-fix`;
+  if (review.shouldConsider) return ` · ${iconSp("review")}${review.shouldConsider} suggestion(s)`;
+  return ` · ${iconSp("review")}looks good`;
 };
+
+/** "🔍 reviewing… · 🧪 4 passed, 1 failed" while the parallel checks run. */
+export function checksSummary(state) {
+  const jobs = state.jobs ?? {};
+  const part = (kind) => {
+    const job = jobs[kind];
+    if (!job) return null;
+    if (job === "running") return `${iconSp(kind)}${kind === "review" ? "reviewing" : "testing"}…`;
+    if (job === "failed") return `${iconSp(kind)}${kind} didn't finish`;
+    return (kind === "review" ? reviewSummary(state.review) : testSummary(state.test)).replace(/^ · /, "");
+  };
+  return ["review", "test"].map(part).filter(Boolean).join(" · ");
+}
 
 const formatDuration = (ms) => {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -49,20 +66,34 @@ const formatDuration = (ms) => {
     : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
 };
 
+const STAGE_OF_PHASE = {
+  plan: 0, implement: 1, check: 2, publish: 3, "awaiting-review": 4, respond: 4,
+  "awaiting-merge": 5, done: 5, merged: 5, closed: 5, cleaned: 6,
+};
+
 export function stageMarks(state) {
-  const order = ["plan", "implement", "review", "publish"];
-  const current = state.phase === "done" ? 4
-    : state.gate === GATES.final || state.phase === "review" || state.phase === "test" ? 2
-    : state.phase === "publish" ? 3
-    : state.phase === "implement" ? 1 : 0;
+  const order = ["plan", "build", "check", "publish", "feedback", "done"];
+  const current = state.gate === GATES.final ? 2 : STAGE_OF_PHASE[state.phase] ?? 0;
   const labels = {
     plan: "Plan",
-    implement: `Build${state.step ? ` ${state.step}/${state.totalSteps ?? "?"}` : ""}`,
-    review: "Review",
+    build: `Build${state.step ? ` ${state.step}/${state.totalSteps ?? "?"}` : ""}`,
+    check: "Check",
     publish: "Publish",
+    feedback: "Feedback",
+    done: "Done",
   };
-  return order.map((key, i) => ({ key, label: labels[key], mark: i < current ? "done" : i === current ? "current" : "todo" }));
+  return order.map((key, i) => ({
+    key, label: `${iconSp(key)}${labels[key]}`, mark: i < current ? "done" : i === current ? "current" : "todo",
+  }));
 }
+
+// Done steps show a green tick; with emojis on, other steps show their emoji, otherwise ◉ (current) or ○ (to do).
+const stageText = (m) => {
+  const plain = m.label.slice(iconSp(m.key).length);
+  if (m.mark === "done") return `✔ ${plain}`;
+  if (icon(m.key)) return m.label;
+  return `${m.mark === "current" ? "◉" : "○"} ${plain}`;
+};
 
 function Header({ state, now }) {
   const marks = stageMarks(state);
@@ -74,21 +105,25 @@ function Header({ state, now }) {
       ...marks.flatMap((m, i) => [
         i > 0 ? h(Text, { key: `sep${i}`, color: "gray" }, " ─ ") : null,
         h(Text, { key: m.key, color: m.mark === "done" ? "green" : m.mark === "current" ? "yellow" : "gray", bold: m.mark === "current" },
-          `${m.mark === "done" ? "✔" : m.mark === "current" ? "◉" : "○"} ${m.label}`),
+          stageText(m)),
       ])),
     h(Text, { color: "gray", wrap: "truncate-end" },
-      `⏱ ${formatDuration(now - Date.parse(state.startedAt))}   💳 ${u.cost.toFixed(1)} req · ${u.calls} calls   🧠 ${state.planner === "ticket-planner-lite" ? "quick plan" : "full plan"}`));
+      `⏱ ${formatDuration(now - Date.parse(state.startedAt))}   💳 ${u.cost.toFixed(1)} req · ${u.calls} calls   ${agentTag(state.planner)}${state.pr?.number ? `   ${iconSp("publish")}PR #${state.pr.number}` : ""}`));
 }
 
 function Activity({ items, height, width }) {
-  // Reserve 3 columns for the icon (some are 2 columns wide) and a space; wrapped rows are indented under the text.
-  const rows = items.flatMap((a) => wrapLines(a.text, width - 3).map((text, j) => ({ a, text, first: j === 0 })));
+  // Reserve room for the agent's emoji and the activity icon (both may be 2 columns wide); wrapped rows are indented.
+  const rows = items.flatMap((a) => wrapLines(a.text, width - 6).map((text, j) => ({ a, text, first: j === 0 })));
   const shown = rows.slice(-height);
   return h(Box, { flexDirection: "column", borderStyle: "single", borderColor: "gray", paddingX: 1, height: height + 2 },
     shown.length === 0 ? h(Text, { color: "gray" }, "No activity yet") : null,
     ...shown.map(({ a, text, first }, i) => {
       const [icon, color] = ACTIVITY_ICON[a.kind] ?? ["·", "white"];
-      return h(Text, { key: i, wrap: "truncate-end" }, h(Text, { color }, first ? `${icon} ` : "  "), h(Text, { color: a.kind === "tool" ? "white" : color }, text));
+      const who = agentIcon(a.agent);
+      return h(Text, { key: i, wrap: "truncate-end" },
+        h(Text, null, first && who ? `${who} ` : first ? "" : "   "),
+        h(Text, { color }, first ? `${icon} ` : "  "),
+        h(Text, { color: a.kind === "tool" ? "white" : color }, text));
     }));
 }
 
@@ -104,7 +139,7 @@ function Output({ title, lines, height, scroll }) {
 
 function PermissionPrompt({ request }) {
   return h(Box, { flexDirection: "column", borderStyle: "double", borderColor: "yellow", paddingX: 1 },
-    h(Text, { bold: true, color: "yellow" }, "⚠️  Permission needed"),
+    h(Text, { bold: true, color: "yellow" }, `⚠️  ${request.agent ? `${agentTag(request.agent)} needs permission` : "Permission needed"}`),
     h(Text, { wrap: "truncate-end" }, request.text),
     h(Text, { color: "gray" }, request.reason),
     h(Text, null, h(Text, { bold: true }, "[y]"), " allow once   ", h(Text, { bold: true }, "[a]"), " allow similar for this run   ",
@@ -180,19 +215,23 @@ export function App({ engine, onQuit, onBack, blockedBy, initialVoice }) {
     else if (kind === "step") act(() => engine.reviseStep(value));
     else if (kind === "final") act(() => engine.reviseFinal(value));
     else if (kind === "respond") act(() => engine.respond(value));
+    else if (kind === "feedback") act(() => engine.reviseFeedback(value));
   };
 
   // Files and git are read when the view or the state changes (or `d` is pressed again), not on every timer tick.
   const bodyText = useMemo(() => (view === "plan" ? (engine.planText() ?? "No plan file yet.")
     : view === "diff" ? (stagedDiff(state.repo) || "Nothing staged.")
     : view === "commits" ? (commitsAhead(state.repo).join("\n") || "No commits yet.") + `\n\n${engine.prDraftText() ?? ""}`
+    : view === "feedback" ? (engine.feedbackText() ?? "No feedback file yet.")
+    : gate === GATES.cleanup ? `${state.lastMessage ? `${state.lastMessage}\n\n` : ""}${iconSp("cleanup")}Clean-up will:\n${engine.cleanupSummary()}`
     : state.lastMessage || (state.busy ? "Working…" : "Starting…")),
   [view, refresh, engine, state.repo, state.lastMessage, state.busy, state.gate, state.step]);
   const titles = {
     message: state.busy ? "Agent output" : "Latest reply",
     plan: `Plan · ${state.planFile}`,
     diff: `Staged changes for step ${state.step} · d to refresh`,
-    commits: "Commits & PR draft",
+    commits: "Commits & PR description",
+    feedback: `${iconSp("feedback")}PR comments and proposed responses · ${state.feedbackFile}`,
   };
 
   const activityHeight = 6;
@@ -243,12 +282,26 @@ export function App({ engine, onQuit, onBack, blockedBy, initialVoice }) {
     if (gate === GATES.final) {
       if (ch === "c") return act(() => engine.carryOn());
       if (ch === "f" && (state.review || state.test?.failed)) return act(() => engine.fixReviewFindings());
-      if (ch === "t") return act(() => engine.runManualTest());
+      if (ch === "t") return act(() => engine.rerunCheck("test"));
+      if (ch === "v") return act(() => engine.rerunCheck("review"));
       if (ch === "i" && state.test) return openFile(testDir(state.repo, state.ticket), "open");
       if (ch === "r") return setInput({ kind: "final", value: "" });
       if (ch === "d") return setView("commits");
       if (ch === "o") return openFile(state.prDraftFile);
     }
+    if (gate === GATES.reviewTimeout) {
+      if (ch === "w") return run(() => engine.keepWaiting());
+      if (ch === "s") return run(() => engine.skipFeedback());
+    }
+    if (gate === GATES.feedback) {
+      if (ch === "a") return act(() => engine.approveFeedback());
+      if (ch === "r") return setInput({ kind: "feedback", value: "" });
+      if (ch === "d") return setView("feedback");
+      if (ch === "s") return run(() => engine.skipFeedback());
+    }
+    if (gate === GATES.cleanup && ch === "c") return run(() => engine.cleanUp());
+    if (!gate && state.phase === "awaiting-review" && ch === "s") return run(() => engine.skipFeedback());
+    if (!gate && (state.phase === "awaiting-merge" || state.phase === "done") && ch === "k") return run(() => engine.checkMerge());
     if (gate === "stopped" || gate === "error") {
       if (ch === "t") return act(() => engine.retry());
       if (ch === "r") return setInput({ kind: "respond", value: "" });
@@ -256,18 +309,33 @@ export function App({ engine, onQuit, onBack, blockedBy, initialVoice }) {
   });
 
   const lastTool = [...activity].reverse().find((a) => a.kind === "tool" || a.kind === "phase");
+  const spin = SPINNER[Math.floor(now / 120) % SPINNER.length];
+  const pr = state.pr?.number ? `PR #${state.pr.number}` : "the PR";
+  const waitLeft = state.waitingUntil ? Math.max(0, Math.ceil((Date.parse(state.waitingUntil) - now) / 60000)) : null;
+  const todoWarning = state.todos ? ` · ${iconSp("warn")}${state.todos} TODO(author) left in the PR description: your team will see them` : "";
   const statusLine = state.busy
-    ? h(Text, { color: "yellow" }, `${SPINNER[Math.floor(now / 120) % SPINNER.length]} Working${lastTool ? `: ${lastTool.text}` : "…"}`)
-    : state.phase === "done"
-      ? h(Text, { color: "green", bold: true }, `✔ Done. Draft PR: ${state.prUrl ?? "(see reply)"}${state.todos ? `  ·  ${state.todos} TODO(author) item(s) to fill in` : ""}`)
+    ? h(Text, { color: "yellow" }, state.phase === "check"
+      ? `${spin} ${checksSummary(state)}`
+      : `${spin} Working${lastTool ? `: ${lastTool.text}` : "…"}`)
+    : state.phase === "cleaned"
+      ? h(Text, { color: "green", bold: true }, `${iconSp("done")}${state.prState === "CLOSED" ? "Closed" : "Merged"} and ${iconSp("cleanup")}cleaned up. ${state.prUrl ?? ""}`)
       : gate ? h(Text, { color: "yellow", bold: true }, {
-          [GATES.plan]: `🛑 The plan is ready for your approval${state.warning ? "  ⚠️ larger than a quick plan ([f] full re-plan)" : ""}`,
-          [GATES.step]: `🛑 Step ${state.step} of ${state.totalSteps ?? "?"} is staged and ready for your review`,
-          [GATES.final]: `🛑 All steps committed${reviewSummary(state.review)}${testSummary(state.test)}. Final check before anything is pushed`,
+          [GATES.plan]: `${iconSp("stop")}The plan is ready for your approval${state.warning ? `  ${iconSp("warn")}larger than a quick plan ([f] full re-plan)` : ""}`,
+          [GATES.step]: `${iconSp("stop")}Step ${state.step} of ${state.totalSteps ?? "?"} is staged and ready for your review`,
+          [GATES.final]: `${iconSp("stop")}Final check before anything is pushed · ${checksSummary(state) || "no checks run"}${todoWarning}`,
+          [GATES.reviewTimeout]: `${iconSp("stop")}${iconSp("waiting")}No review on ${pr} yet`,
+          [GATES.feedback]: `${iconSp("stop")}${iconSp("feedback")}${state.feedback?.comments ?? "?"} comments on ${pr}: ${state.feedback?.fix ?? "?"} to fix, ${state.feedback?.decline ?? "?"} to decline (round ${state.round})`,
+          [GATES.cleanup]: state.phase === "closed"
+            ? `${iconSp("stop")}${iconSp("closed")}${pr} was closed without merging · ${iconSp("cleanup")}clean up? (the branch is kept)`
+            : `${iconSp("stop")}${iconSp("merged")}${pr} was merged · ${iconSp("cleanup")}ready to clean up`,
           stopped: "✋ Jarvis stopped and needs your input",
-          error: "⚠️ Something went wrong",
+          error: `${iconSp("warn")}Something went wrong`,
         }[gate] ?? gate)
-      : h(Text, null, " ");
+      : state.phase === "awaiting-review"
+        ? h(Text, { color: "cyan" }, `${spin} ${iconSp("waiting")}Waiting for ${agentTag("copilot")}'s review on ${pr} (round ${state.round}${waitLeft != null ? `, up to ${waitLeft}m more` : ""})`)
+        : state.phase === "awaiting-merge" || state.phase === "done"
+          ? h(Text, { color: "green" }, `${iconSp("publish")}${pr} is open for review. Jarvis offers to ${iconSp("cleanup")}clean up once it's merged`)
+          : h(Text, null, " ");
 
   const globalKeys = [["p", "plan"], ["m", "reply"], ["v", `voice ${voice ? "on" : "off"}`],
     ...(onBack ? [["esc", "home"]] : []), ["q", "quit (resume later)"]];
@@ -277,6 +345,8 @@ export function App({ engine, onQuit, onBack, blockedBy, initialVoice }) {
     ...(gate === GATES.final && (state.review || state.test?.failed)
       ? [["f", `fix ${[state.review && "review", state.test?.failed && "test"].filter(Boolean).join(" & ")} findings`]] : []),
     ...(gate === GATES.final && state.test ? [["i", "open test screenshots"]] : []),
+    ...(!gate && state.phase === "awaiting-review" ? [["s", "stop waiting"]] : []),
+    ...(!gate && (state.phase === "awaiting-merge" || state.phase === "done") ? [["k", "check for merge now"]] : []),
   ];
 
   return h(Box, { flexDirection: "column" },
@@ -288,7 +358,7 @@ export function App({ engine, onQuit, onBack, blockedBy, initialVoice }) {
       ? h(PermissionPrompt, { request: permission })
       : input
         ? h(Box, { borderStyle: "round", borderColor: "cyan", paddingX: 1 },
-            h(Text, { color: "cyan" }, input.kind === "respond" ? "Guidance: " : "Changes: "),
+            h(Text, { color: "cyan" }, input.kind === "respond" ? "Guidance: " : input.kind === "feedback" ? "Change the plan: " : "Changes: "),
             h(TextInput, { value: input.value, onChange: (value) => setInput({ ...input, value }), onSubmit: submitInput, placeholder: "describe what to change, Enter to send, Esc to cancel" }))
         : h(Box, { paddingX: 1 }, h(KeyHints, { keys: [...gateKeys, ...globalKeys] })));
 }

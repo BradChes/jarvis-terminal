@@ -1,9 +1,11 @@
+import { agentTag } from "./identity.mjs";
 import { execFile } from "node:child_process";
 
-/** Which activity entries are worth a desktop notification: checkpoints and stops. */
+/** Which activity entries are worth a desktop notification: checkpoints and stops, labelled with the agent. */
 export function notificationFor(entry, ticket) {
-  if (entry.kind === "gate") return { title: `Jarvis · ${ticket}`, message: entry.text };
-  if (entry.kind === "error") return { title: `Jarvis · ${ticket} needs you`, message: entry.text };
+  const who = entry.agent ? `${agentTag(entry.agent)}: ` : "";
+  if (entry.kind === "gate") return { title: `Jarvis · ${ticket}`, message: `${who}${entry.text}` };
+  if (entry.kind === "error") return { title: `Jarvis · ${ticket} needs you`, message: `${who}${entry.text}` };
   return null;
 }
 

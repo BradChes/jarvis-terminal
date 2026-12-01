@@ -11,16 +11,33 @@ import { GATES } from "../src/engine.mjs";
 import { FakeEngine } from "./fakes.mjs";
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
+// Polls instead of a fixed delay, so a busy machine doesn't fail the test.
+async function until(check, ms = 2000) {
+  const end = Date.now() + ms;
+  while (!check() && Date.now() < end) await tick(10);
+  await tick(); // let Ink attach the key handlers for what's now on screen
+}
+const seen = (ui, re) => until(() => re.test(ui.lastFrame()));
+const called = (engine, name) => until(() => engine.calls.at(-1)?.[0] === name);
 
 const mount = (engine) => render(React.createElement(App, { engine, initialVoice: false }));
 
-test("stage marks follow the phase and gate", () => {
+test("stage marks follow the phase and gate, with an emoji per step (or plain text with JARVIS_EMOJI=0)", () => {
   const marks = (s) => stageMarks(s).map((m) => m.mark[0]).join("");
-  assert.equal(marks({ phase: "plan" }), "cttt");
-  assert.equal(marks({ phase: "implement", step: 2, totalSteps: 3 }), "dctt");
-  assert.equal(marks({ phase: "implement", gate: GATES.final }), "ddct");
-  assert.equal(marks({ phase: "done" }), "dddd");
-  assert.equal(stageMarks({ phase: "implement", step: 2, totalSteps: 3 })[1].label, "Build 2/3");
+  assert.equal(marks({ phase: "plan" }), "cttttt");
+  assert.equal(marks({ phase: "implement", step: 2, totalSteps: 3 }), "dctttt");
+  assert.equal(marks({ phase: "check" }), "ddcttt");
+  assert.equal(marks({ phase: "implement", gate: GATES.final }), "ddcttt");
+  assert.equal(marks({ phase: "awaiting-review" }), "ddddct");
+  assert.equal(marks({ phase: "awaiting-merge" }), "dddddc");
+  assert.equal(marks({ phase: "cleaned" }), "dddddd");
+  assert.deepEqual(stageMarks({ phase: "plan" }).map((m) => m.label), ["📋 Plan", "🛠️ Build", "🔍🧪 Check", "🚀 Publish", "💬 Feedback", "✅ Done"]);
+  process.env.JARVIS_EMOJI = "0";
+  try {
+    assert.equal(stageMarks({ phase: "implement", step: 2, totalSteps: 3 })[1].label, "Build 2/3");
+  } finally {
+    delete process.env.JARVIS_EMOJI;
+  }
 });
 
 test("plan gate: shows the plan prompt, approves with 'a', and sends revisions typed after 'r'", async () => {
@@ -86,21 +103,22 @@ test("permission prompt takes over the keys and answers the engine", async () =>
   ui.unmount();
 });
 
-test("final gate carries on with 'c'; done state shows the PR link; activity is listed", async () => {
-  const engine = new FakeEngine({ phase: "implement", gate: GATES.final });
+test("final gate carries on with 'c' and warns about TODO(author); activity lines show the agent's emoji", async () => {
+  const engine = new FakeEngine({ phase: "implement", gate: GATES.final, todos: 2 });
   const ui = mount(engine);
-  await tick();
-  engine.emit("activity", { at: Date.now(), kind: "deny", text: "rm -rf build (blocked)" });
-  await tick();
-  assert.match(ui.lastFrame(), /✖ rm -rf build/);
-  ui.stdin.write("c");
-  await tick();
-  assert.deepEqual(engine.calls.at(-1), ["carryOn"]);
-  engine.set({ phase: "done", gate: null, prUrl: "https://example/pr/9", todos: 1 });
-  await tick();
-  assert.match(ui.lastFrame(), /Draft PR: https:\/\/example\/pr\/9/);
-  assert.match(ui.lastFrame(), /1 TODO\(author\)/);
-  ui.unmount();
+  try {
+    await tick();
+    engine.emit("activity", { at: Date.now(), kind: "deny", text: "rm -rf build (blocked)", agent: "ticket-tester" });
+    await tick();
+    assert.match(ui.lastFrame(), /🧪 ✖ rm -rf build/);
+    assert.match(ui.lastFrame(), /⚠️ 2 TODO\(author\) left in the PR/);
+    assert.match(ui.lastFrame(), /\[c\] carry on: push & open PR for review/);
+    ui.stdin.write("c");
+    await tick();
+    assert.deepEqual(engine.calls.at(-1), ["carryOn"]);
+  } finally {
+    ui.unmount();
+  }
 });
 
 test("long lines wrap inside the panel instead of being cut off", async () => {
@@ -159,32 +177,59 @@ test("step gate 'd' shows the full staged diff, not just the file list", async (
   }
 });
 
-test("final gate shows the AI review result and 'f' asks for the findings to be fixed", async () => {
-  const engine = new FakeEngine({ phase: "implement", gate: GATES.final, review: { verdict: "needs-changes", mustFix: 2, shouldConsider: 1 } });
+test("checks in parallel show both jobs; the final gate shows both results and 'f' fixes them", async () => {
+  const engine = new FakeEngine({ phase: "check", busy: true, jobs: { review: "done", test: "running" }, review: { verdict: "needs-changes", mustFix: 2, shouldConsider: 1 } });
   const ui = mount(engine);
   try {
     await tick();
-    assert.match(ui.lastFrame(), /AI review: 2 must-fix/);
-    assert.match(ui.lastFrame(), /\[f\] fix review findings/);
+    assert.match(ui.lastFrame(), /🔍 2 must-fix · 🧪 testing…/);
+    engine.set({ phase: "implement", busy: false, gate: GATES.final, jobs: { review: "done", test: "done" }, test: { passed: 3, failed: 1, notTested: 1 } });
+    await tick();
+    assert.match(ui.lastFrame(), /⚠️ 🔍 2 must-fix · ⚠️ 🧪 3 passed, 1 failed/);
+    assert.match(ui.lastFrame(), /\[f\] fix review & test findings/);
+    assert.match(ui.lastFrame(), /\[i\] open test screenshots/);
     ui.stdin.write("f");
     await tick();
     assert.deepEqual(engine.calls.at(-1), ["fixReviewFindings"]);
+    ui.stdin.write("t");
+    await tick();
+    assert.deepEqual(engine.calls.at(-1), ["rerunCheck", "test"]);
   } finally {
     ui.unmount();
   }
 });
 
-test("final gate: 't' runs the manual test, and test results show in the status line", async () => {
-  const engine = new FakeEngine({ phase: "implement", gate: GATES.final, test: { passed: 3, failed: 1, notTested: 1 } });
+test("after publishing: waiting, the 💬 feedback checkpoint keys, and the 🧹 clean-up checkpoint", async () => {
+  const engine = new FakeEngine({ phase: "awaiting-review", pr: { number: 7 }, round: 1 });
   const ui = mount(engine);
   try {
+    await seen(ui, /⏳ Waiting for 🤖 Copilot's review on PR #7 \(round 1/);
+    assert.match(ui.lastFrame(), /⏳ Waiting for 🤖 Copilot's review on PR #7 \(round 1/);
+    engine.set({ phase: "respond", gate: GATES.feedback, feedback: { comments: 3, fix: 2, decline: 1 } });
+    await seen(ui, /💬 3 comments on PR #7: 2 to fix, 1 to decline \(round 1\)/);
+    assert.match(ui.lastFrame(), /💬 3 comments on PR #7: 2 to fix, 1 to decline \(round 1\)/);
+    ui.stdin.write("d");
+    await seen(ui, /PR feedback: T-1/);
+    assert.match(ui.lastFrame(), /PR feedback: T-1/);
+    ui.stdin.write("r");
+    await seen(ui, /Change the plan:/);
     await tick();
-    assert.match(ui.lastFrame(), /🧪 3 passed, 1 failed, 1 not tested/);
-    assert.match(ui.lastFrame(), /\[f\] fix test findings/);
-    assert.match(ui.lastFrame(), /\[i\] open test screenshots/);
-    ui.stdin.write("t");
+    ui.stdin.write("decline #2");
     await tick();
-    assert.deepEqual(engine.calls.at(-1), ["runManualTest"]);
+    ui.stdin.write("\r");
+    await called(engine, "reviseFeedback");
+    assert.deepEqual(engine.calls.at(-1), ["reviseFeedback", "decline #2"]);
+    ui.stdin.write("a");
+    await called(engine, "approveFeedback");
+    assert.deepEqual(engine.calls.at(-1), ["approveFeedback"]);
+
+    engine.set({ phase: "merged", gate: GATES.cleanup, feedback: null });
+    await seen(ui, /🔀 PR #7 was merged · 🧹 ready to clean up/);
+    assert.match(ui.lastFrame(), /🔀 PR #7 was merged · 🧹 ready to clean up/);
+    assert.match(ui.lastFrame(), /Remove 12\.0 MB of generated files/);
+    ui.stdin.write("c");
+    await called(engine, "cleanUp");
+    assert.deepEqual(engine.calls.at(-1), ["cleanUp"]);
   } finally {
     ui.unmount();
   }

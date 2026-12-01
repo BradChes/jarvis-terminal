@@ -11,7 +11,7 @@ The plain-English overview and first-time setup are in [README.md](./README.md).
 
 ## 2. Architecture Overview
 
-The workflow combines **six modular skills** (plus the external `twg`/`twg-jira` and `modern-ios-engineer` skills) with **six model-specific subagents** (two interchangeable planners, plus an optional tester) and **human review at every stage**: the plan, each incremental step, and a final check (informed by an AI review, and optionally a manual test in the simulator) before anything is pushed:
+The workflow combines **seven modular skills** (plus the external `twg`/`twg-jira` and `modern-ios-engineer` skills) with **seven model-specific subagents** (two interchangeable planners) and **human review at every stage**: the plan, each incremental step, a final check (informed by an AI review and a manual test in the simulator, run side by side) before anything is pushed, and the proposed fixes and replies before anything is posted on the PR. Each agent has an emoji used in chat and in Jarvis: 🧠 Planner, ⚡ Quick planner, 🛠️ Implementer, 🔍 Reviewer, 🧪 Tester, 🚀 Publisher, 💬 Responder (and 🤖 for GitHub's Copilot reviewer, 🧹 for clean-up):
 
 ```text
 ticket-to-pr (Main Orchestrator Skill)
@@ -32,29 +32,44 @@ ticket-to-pr (Main Orchestrator Skill)
  │                                             └─ feedback  → revise the same step, review again
  │                                             finally: full test suite + drafts <repo>/.jarvis/<TICKET-ID>/pr.md
  │
- ├── Phase 2b: AI Review (read-only, skip with "no AI review" / jarvis --no-review)
+ ├── Phase 2b: 🔍 AI Review + 🧪 Manual Test, side by side (each skippable: "no AI review" / "no testing",
+ │    │                                                       jarvis --no-review / --no-test)
  │    ├── Subagent: ticket-reviewer.agent.md (Model: claude-sonnet-5.5)
- │    └── Skill:    ticket-review/SKILL.md ──► reads the full branch diff against the plan, writes
- │                                         <repo>/.jarvis/<TICKET-ID>/review.md (verdict, acceptance-criteria
- │                                         checklist, must-fix / should-consider findings); never edits code
- │
- ├── 🛑 FINAL GATE: Human reads the AI review, checks commits & PR draft, then:
- │    ├── optional "test it" → Phase 2c, then back to this gate
- │    ├── "fix the review findings" (review + any test failures → implementer extra step → step gate → review again)
- │    └── "carry on"
- │
- ├── Phase 2c (optional, only when asked): Manual Test in the iOS Simulator
- │    ├── Subagent: ticket-tester.agent.md (Model: claude-sonnet-5.5)
- │    └── Skill:    ticket-test/SKILL.md ──► builds the branch, copies the driver/ Xcode project into .jarvis/,
- │                                         writes one XCUITest per acceptance criterion that drives the real app
- │                                         by bundle ID, exports screenshots + UI hierarchy from the .xcresult,
- │                                         writes <repo>/.jarvis/<TICKET-ID>/test.md (✅/❌/⚪ per criterion);
+ │    │   Skill:    ticket-review/SKILL.md ──► reads the full branch diff against the plan, writes
+ │    │                                    <repo>/.jarvis/<TICKET-ID>/review.md (verdict, acceptance-criteria
+ │    │                                    checklist, must-fix / should-consider findings); never edits code
+ │    └── Subagent: ticket-tester.agent.md (Model: claude-sonnet-5.5)
+ │        Skill:    ticket-test/SKILL.md ──► builds the branch (shared DerivedData), copies the driver/ Xcode
+ │                                         project into .jarvis/, writes one XCUITest per acceptance criterion
+ │                                         that drives the real app by bundle ID, exports screenshots + UI
+ │                                         hierarchy, writes <repo>/.jarvis/<TICKET-ID>/test.md (✅/❌/⚪);
  │                                         Xcode tools only, never edits the app
  │
- └── Phase 3: Push & Draft PR
-      ├── Subagent: ticket-pr-publisher.agent.md (Model: claude-haiku-5.5)
-      └── Skill:    ticket-pr-publish/SKILL.md ──► pushes commits, opens Draft PR via gh using the PR draft,
-                                               returns commits + PR URL (nothing is posted to Jira)
+ ├── 🛑 FINAL GATE: Human reads the review and test results, checks commits & PR description, then:
+ │    ├── "fix the findings" (review + any test failures → implementer extra step → step gate → checks again)
+ │    ├── "test it again" / "review it again"
+ │    └── "carry on"
+ │
+ ├── Phase 3: 🚀 Push & Open the PR for Review
+ │    ├── Subagent: ticket-pr-publisher.agent.md (Model: claude-haiku-5.5)
+ │    └── Skill:    ticket-pr-publish/SKILL.md ──► pushes commits, opens a ready-for-review PR via gh with
+ │                                             --reviewer @copilot (falls back without it), returns commits,
+ │                                             PR URL and whether Copilot was requested (nothing posted to Jira)
+ │
+ ├── Phase 4: 💬 Respond to Review Comments (at most 2 rounds)
+ │    ├── ⏳ wait for a review (every 30 s, up to 15 min; ignores the PR author's own replies)
+ │    ├── Subagent: ticket-responder.agent.md (Model: claude-sonnet-5.5)
+ │    └── Skill:    ticket-pr-respond/SKILL.md ──► triage: reads unanswered comments (Copilot's and people's),
+ │                                             writes <repo>/.jarvis/<TICKET-ID>/feedback.md (fix / decline /
+ │                                             answer per comment); changes nothing
+ │         🛑 FEEDBACK GATE: Human approves the proposal (or asks for changes → revise)
+ │                                             act: one commit per round, verify, push, reply to every comment,
+ │                                             resolve fixed threads, re-request Copilot in round 1 only
+ │
+ └── Phase 5: 🧹 Clean Up After Merge (on request, or Jarvis's 🛑 clean-up gate)
+      └── no agent: keeps the text notes, removes the rest of <repo>/.jarvis/<TICKET-ID>/, uninstalls the
+          test build from the simulator, and deletes the local branch only if it's merged and clean
+          (jarvis cleanup <TICKET-ID>; in chat the AI gives you the commands, because it can't delete)
 ```
 
 ### Built-In Workflow Rules
@@ -73,18 +88,20 @@ ticket-to-pr (Main Orchestrator Skill)
    ```
    Earlier commits are never amended or rewritten. The implementer stops after 3 failed fix attempts, or if the plan turns out to be wrong. If interrupted, it works out where it was from the commits and any staged step awaiting review.
 6. **Safe Staging:** Each commit contains only the files changed for that step — never build products, `DerivedData`, or `xcuserdata`. Git hooks are never skipped.
-7. **Nothing Leaves Your Machine Before the Final Gate:** Commits stay local until you say "carry on"; only then does the publisher push.
-8. **Reviewable PR Draft:** The implementer writes the PR title (line 1) and description to `<repo>/.jarvis/<TICKET-ID>/pr.md`. Edit it at the final gate (`code .jarvis/<TICKET-ID>/pr.md`) and the publisher uses your version.
-9. **Follows the Repo's PR Template & Title Convention:** If the repo has a pull request template (`pull_request_template.md` in the root, `docs/`, or `.github/`, or a `PULL_REQUEST_TEMPLATE/` folder), the PR draft fills it in section by section, keeping every heading and checklist. Anything the AI can't supply, such as screenshots for a **Demo** section, is left as a `TODO(author): …` note for you to complete at the final gate or before marking the PR ready. The title follows any rule the repo defines (for example, a Dangerfile that expects `[area] Description (TICKET-ID)`), otherwise `<TICKET-ID>: <summary>`.
-10. **Safe Publishing:** The publisher refuses to run on the default branch, never force-pushes, asks before including uncommitted changes, reuses an existing PR for the branch, and targets the repo's default base branch explicitly.
-11. **AI Review Before the Final Gate:** after the last step, a separate reviewer agent sees the change fresh. It checks every acceptance criterion from the plan and looks for bugs, leftover debug code, missing tests and out-of-scope files, reporting only high-confidence findings graded **must fix** or **should consider**. It is read-only. Fixes happen only if you ask, as an extra implementer step that you review like any other.
+7. **Nothing Leaves Your Machine Before the Final Gate:** Commits stay local until you say "carry on"; only then does the publisher push. After that, nothing is pushed or replied on the PR until you approve the feedback proposal.
+8. **Reviewable PR Description:** The implementer writes the PR title (line 1) and description to `<repo>/.jarvis/<TICKET-ID>/pr.md`. Edit it at the final gate (`code .jarvis/<TICKET-ID>/pr.md`) and the publisher uses your version.
+9. **Follows the Repo's PR Template & Title Convention:** If the repo has a pull request template (`pull_request_template.md` in the root, `docs/`, or `.github/`, or a `PULL_REQUEST_TEMPLATE/` folder), the PR description fills it in section by section, keeping every heading and checklist. Anything the AI can't supply, such as screenshots for a **Demo** section, is left as a `TODO(author): …` note for you to complete at the final gate. The final gate warns about any left, because the PR is visible to the team as soon as it opens. The title follows any rule the repo defines (for example, a Dangerfile that expects `[area] Description (TICKET-ID)`), otherwise `<TICKET-ID>: <summary>`.
+10. **Safe Publishing:** The publisher refuses to run on the default branch, never force-pushes, asks before including uncommitted changes, and targets the repo's default base branch explicitly. The PR opens **ready for review** with `--reviewer @copilot`; if that request fails, it opens without it and says so. An existing PR for the branch is reused (`gh pr ready` if it was a draft, `gh pr edit --add-reviewer @copilot`). It never merges or closes PRs (both denied by the rules).
+11. **AI Review Before the Final Gate:** after the last step, a separate reviewer agent sees the change fresh, alongside the manual test. It checks every acceptance criterion from the plan and looks for bugs, leftover debug code, missing tests and out-of-scope files, reporting only high-confidence findings graded **must fix** or **should consider**. It is read-only. Fixes happen only if you ask, as an extra implementer step that you review like any other.
 12. **Read Ticket Output Without Prompts:** the planner reads `twg` output with `jq`, `grep`, `head` or `sed -n` (all on the allow list) and never pipes it into `python3` or other scripting languages, so planning doesn't stop for permission.
-13. **Optional Manual Test, Xcode Only:** when asked at the final gate, a tester agent drives the real app in the simulator with XCUITest (a separate test-driver project launches it by bundle ID), checks each acceptance criterion, takes screenshots, and reports pass / fail / not tested. It never modifies the app's project or code, never erases simulators (denied by the rules), and only reports. Fixes happen if you ask, together with the review's findings. Screenshots are listed for the PR's Demo section, since GitHub only accepts images dragged in on its website.
-14. **No Jira Writes:** The workflow only *reads* from Jira (for planning). It does not comment on or update the ticket, so publishing never fails on Jira authentication.
+13. **Manual Test, Xcode Only:** alongside the AI review (unless you ask for no testing), a tester agent drives the real app in the simulator with XCUITest (a separate test-driver project launches it by bundle ID), checks each acceptance criterion, takes screenshots, and reports pass / fail / not tested. It never modifies the app's project or code, never erases simulators (denied by the rules), and only reports. Fixes happen if you ask, together with the review's findings. Screenshots are listed for the PR's Demo section, since GitHub only accepts images dragged in on its website. Builds go in Xcode's shared DerivedData (and the test driver's in `~/.copilot/jarvis/driver-build`), so `.jarvis/` stays small.
+14. **Responding to Review Comments, With Approval:** the responder answers unanswered inline comments, review summaries and conversation comments, from 🤖 Copilot (inline comments by `Copilot`, summaries by `copilot-pull-request-reviewer`) and from people. It skips other bots, praise and its own replies, leans towards fixing what people ask for, and marks any proposed decline of a person's comment as 👤 *needs your OK*. Replies are written to `.jarvis/<TICKET-ID>/replies/<id>.md` and posted with `gh api …/comments/<id>/replies -F body=@file` or `gh pr comment --body-file`. Only threads it **fixed** are resolved (via the `resolveReviewThread` GraphQL mutation), so declined ones stay visible. At most 2 rounds; one commit per round; never force-pushes.
+15. **Clean-Up Only When Safe:** after the merge, generated files are removed except the text notes (`plan.md`, `pr.md`, `review.md`, `test.md`, `feedback.md`, `jarvis.json`). The local branch is deleted only if the PR was **merged**, the branch has nothing GitHub doesn't, and there are no uncommitted changes. The AI itself is never allowed to delete files or branches; Jarvis's own code does it.
+16. **No Jira Writes:** The workflow only *reads* from Jira (for planning). It does not comment on or update the ticket, so publishing never fails on Jira authentication.
 
 > **Cost note:** reviewing every step means one implementer call per step, and each call re-reads the plan and skills — expect somewhat higher cost than an uninterrupted run. Use "run the rest without review" for trivial remaining steps.
 
-> **Merging:** the PR contains one commit per step. Use **Squash and merge** if your team prefers a single commit per ticket on the main branch, or a regular merge/rebase to keep the step history.
+> **Merging:** the PR contains one commit per step, plus one per feedback round. Use **Squash and merge** if your team prefers a single commit per ticket on the main branch, or a regular merge/rebase to keep the step history.
 
 ---
 
@@ -124,7 +141,10 @@ The skills and agents live in the Jarvis repository under `copilot/`. From the r
 
 Windows isn't supported by `install.sh`; copy (or `mklink /D`) the same folders into `%USERPROFILE%\.copilot\` by hand.
 
-### D. Optional: iOS Engineering Skill
+### D. Copilot Code Review
+For 🤖 Copilot to review the PR, Copilot code review must be enabled for your account or organisation on GitHub.com, and a recent `gh` (`gh upgrade` or `brew upgrade gh`) that supports `--reviewer @copilot`. It isn't available on GitHub Enterprise Server. Each Copilot review uses premium requests. Without it, the PR still opens; the responder can still answer people's comments.
+
+### E. Optional: iOS Engineering Skill
 If `~/.copilot/skills/modern-ios-engineer/SKILL.md` exists, the planner and implementer load it for iOS architecture, Swift and testing standards. It is not shipped in this repo. Without it the workflow still runs; the AI follows the repo's existing conventions and its own defaults.
 
 ---
@@ -139,7 +159,8 @@ If `~/.copilot/skills/modern-ios-engineer/SKILL.md` exists, the planner and impl
 │   ├── ticket-implementer.agent.md
 │   ├── ticket-reviewer.agent.md
 │   ├── ticket-tester.agent.md
-│   └── ticket-pr-publisher.agent.md
+│   ├── ticket-pr-publisher.agent.md
+│   └── ticket-responder.agent.md
 └── skills/
     ├── ticket-to-pr/                  SKILL.md, README.md, TECHNICAL.md, permissions.json, announce.sh
     │                                (+ copilot-ticket.sh, generated per user and git-ignored)
@@ -147,7 +168,8 @@ If `~/.copilot/skills/modern-ios-engineer/SKILL.md` exists, the planner and impl
     ├── ticket-implement/SKILL.md
     ├── ticket-review/SKILL.md
     ├── ticket-test/                 SKILL.md + driver/ (JarvisDriver.xcodeproj: host app + UI-test target)
-    └── ticket-pr-publish/SKILL.md
+    ├── ticket-pr-publish/SKILL.md
+    └── ticket-pr-respond/SKILL.md
 
 ~/.copilot/                      # where Copilot looks; install.sh symlinks the above here
 ├── agents/ticket-*.agent.md       → <jarvis repo>/copilot/agents/…
@@ -165,8 +187,10 @@ If `~/.copilot/skills/modern-ios-engineer/SKILL.md` exists, the planner and impl
     ├── plan.md                  # written by ticket-plan
     ├── pr.md                    # PR title + description, written by ticket-implement
     ├── review.md                # AI review findings, written by ticket-review
-    ├── test.md                  # manual test results, written by ticket-test (optional)
-    ├── test/                    # test driver copy, builds, .xcresult bundles, screens/
+    ├── test.md                  # manual test results, written by ticket-test
+    ├── test/                    # test driver copy, latest .xcresult bundle, screens/ (removed by clean-up)
+    ├── feedback.md              # proposed fixes / declines per review comment, written by ticket-pr-respond
+    ├── replies/                 # the replies posted on the PR (removed by clean-up)
     └── jarvis.json              # Jarvis progress (only when run through Jarvis)
 ```
 
@@ -181,6 +205,8 @@ All auto-approve / block rules live in **one file**: `copilot/skills/ticket-to-p
 * `deny`: commands that always ask or are refused. Deny always wins, and every part of a chained command (`&&`, `;`, `|`) is checked.
 * `cliExtraAllow`: deliberately broader rules for the Copilot CLI (see below).
 
+For pull requests: creating, marking ready, commenting, requesting **only** `@copilot`, reading comments and reviews, replying to a review comment and resolving a thread are allowed. `gh pr merge`, `gh pr close`, `gh pr ready --undo`, `gh repo delete`, `gh api -X DELETE`, force pushes, branch-deleting pushes and `git branch -d`/`-D` are denied. Other `gh api` writes ask.
+
 **Jarvis** reads the file directly. For **VS Code** and the **Copilot CLI**, generate their formats from it with the Jarvis sync script after any edit:
 ```bash
 cd <jarvis repo>
@@ -189,7 +215,7 @@ npm run sync-rules -- --write # update VS Code settings (backed up first) and re
 ```
 * **VS Code:** replaces only the `chat.tools.terminal.autoApprove` block in your user `settings.json`; everything else is kept.
 * **Copilot CLI:** writes `copilot-ticket.sh`. Run it instead of `copilot` (e.g. `alias cj="$HOME/.copilot/skills/ticket-to-pr/copilot-ticket.sh"`). The CLI can only match a command plus its first subcommand, so:
-  * Rules it can't express exactly (e.g. `git push -u origin HEAD`, `gh pr create --draft`, the `twg` read-only regexes) are left out, and those commands ask.
+  * Rules it can't express exactly (e.g. the `gh api` reply and resolve regexes, `gh pr edit --add-reviewer @copilot`, the `twg` read-only regexes) are left out, and those commands ask.
   * An allow that would also let through a blocked form (e.g. `git branch` vs `git branch -D`) is left out, unless you deliberately list it in `cliExtraAllow`. That list currently holds `write`, `swift`, `git commit` and `git switch`. (`xcrun` was removed so `xcrun simctl erase` and `delete` can never be auto-allowed in the CLI; simulator commands ask there.)
   * The generated script lists everything it left out at the top.
 
@@ -203,14 +229,17 @@ npm run sync-rules -- --write # update VS Code settings (backed up first) and re
    > `Run ticket-to-pr on PROJ-123`
 3. **At Gate 1:** Review the incremental plan and branch name (`fix/...` or `feat/...`). Reply **`Approved`**, or describe changes and the planner will revise the plan.
 4. **At each step gate:** Open VS Code's **Source Control** panel (`Ctrl+Shift+G`) and review the **Staged Changes** for that step. Reply **`Approve`** (or "next") to commit it and move on, describe changes to have the same step revised, or say **`Run the rest without review`**.
-5. **At the final gate:** Read the AI review, optionally reply **`Test it`** for a manual test in the simulator, then reply **`Fix the review findings`** to have the review findings and any test failures addressed as an extra step, check the commit list and full test results, edit the PR draft (`.jarvis/<TICKET-ID>/pr.md`) and fill in any `TODO(author)` items such as Demo screenshots, then reply **`Carry on`**.
-6. The publisher pushes and reports the commits and Draft PR URL.
+5. **At the final gate:** Read the AI review and the test results (they run side by side), reply **`Fix the findings`** to have them addressed as an extra step, check the commit list and full test results, edit the PR description (`.jarvis/<TICKET-ID>/pr.md`) and fill in any `TODO(author)` items such as Demo screenshots, then reply **`Carry on`**.
+6. The publisher pushes and reports the commits, the PR URL and whether 🤖 Copilot was asked to review.
+7. **At the feedback gate:** read the proposal in `.jarvis/<TICKET-ID>/feedback.md`. Reply **`Approved`** to have the fixes pushed and the replies posted, or say what to change. Up to 2 rounds.
+8. **After the merge:** say **`Clean up PROJ-123`**, or run `jarvis cleanup PROJ-123`.
 
 ### 🖥️ Jarvis Terminal App (Copilot SDK)
 A terminal UI that runs the same agents and skills, with the checkpoints as keys instead of chat replies. It lives in the root of the same repository; see its README.
 ```bash
 jarvis                       # home screen: every ticket in every repo; type a ticket key or /help
-jarvis PROJ-123 --quick     # plan → [a]pprove → each step [a]pprove/[r]evise/[s]kip review → AI review → optional [t]est → [f]ix findings or [c]arry on → draft PR
+jarvis PROJ-123 --quick     # plan → [a]pprove → each step [a]pprove/[r]evise/[s]kip review → 🔍 review + 🧪 test side by side
+                             #   → [f]ix findings or [c]arry on → 🚀 PR for review → 💬 [a]pprove replies → 🔀 merged → 🧹 [c]lean up
 jarvis status                # where each ticket, in every repo, is up to; progress is saved, so reopen a ticket to resume
 ```
 
@@ -233,4 +262,5 @@ This plans with **Sonnet** instead of Opus; everything else is identical. In a s
 * **Implement a saved plan:** `Use ticket-implement on PROJ-123` → does the next step and stops for review; reply `approve step N` or give feedback (run `ticket-plan` first)
 * **AI review of a finished branch:** `Use ticket-review on PROJ-123` → writes `.jarvis/PROJ-123/review.md`; changes no code
 * **Manual test of a finished branch:** `Use ticket-test on PROJ-123` → drives the app in the simulator, writes `.jarvis/PROJ-123/test.md` and screenshots; changes no code
-* **Push & open Draft PR for a branch with local commits:** `Use ticket-pr-publish on PROJ-123` → uses `.jarvis/PROJ-123/pr.md` if present, otherwise builds the description from the commits
+* **Push & open the PR for a branch with local commits:** `Use ticket-pr-publish on PROJ-123` → uses `.jarvis/PROJ-123/pr.md` if present, otherwise builds the description from the commits; asks 🤖 Copilot to review
+* **Answer the review comments on an open PR:** `Use ticket-pr-respond on PROJ-123` → proposes fixes and replies in `.jarvis/PROJ-123/feedback.md`, then acts once you approve

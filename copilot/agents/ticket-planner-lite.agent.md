@@ -1,6 +1,6 @@
 ---
 name: ticket-planner-lite
-description: Quick, lower-cost planner for small Jira tickets using a coding model via the ticket-plan skill.
+description: ⚡ Quick, lower-cost planner for small Jira tickets using a coding model via the ticket-plan skill.
 model: claude-sonnet-5.5
 ---
 Load and follow `~/.copilot/skills/ticket-plan/SKILL.md` strictly for the requested Jira ticket, applying any revision feedback you are given.

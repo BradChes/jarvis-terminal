@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import { DEFAULT_RULES_PATH } from "./permissions.mjs";
 
-export const REQUIRED_AGENTS = ["ticket-planner", "ticket-planner-lite", "ticket-implementer", "ticket-reviewer", "ticket-tester", "ticket-pr-publisher"];
-export const SKILLS = ["ticket-plan", "ticket-implement", "ticket-review", "ticket-test", "ticket-pr-publish", "twg-jira", "modern-ios-engineer"];
+export const REQUIRED_AGENTS = ["ticket-planner", "ticket-planner-lite", "ticket-implementer", "ticket-reviewer", "ticket-tester", "ticket-pr-publisher", "ticket-responder"];
+export const SKILLS = ["ticket-plan", "ticket-implement", "ticket-review", "ticket-test", "ticket-pr-publish", "ticket-pr-respond", "twg-jira", "modern-ios-engineer"];
 
 /** Ask Copilot which agents and skills it can see from `cwd`. Returns { ok, lines }. */
 export async function checkSetup(client, cwd) {

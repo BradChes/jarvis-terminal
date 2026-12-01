@@ -62,7 +62,7 @@ need() { # need <command> <why> <how to get it>
   if command -v "$1" >/dev/null 2>&1; then say_ok "$1 found"; else say_bad "$1 missing: $2. Install: $3"; MISSING=1; fi
 }
 need git  "used for branches and commits" "xcode-select --install"
-need gh   "opens the draft pull request on GitHub" "brew install gh"
+need gh   "opens the pull request and answers its reviews on GitHub" "brew install gh"
 need twg  "reads the Jira ticket (read-only)" "curl -fsSL --retry 2 https://teamwork-graph.atlassian.com/cli/install | bash   (then add ~/.local/bin to your PATH)"
 need node "runs Jarvis and generates the permission rules" "brew install node   (version 22 or newer)"
 if command -v node >/dev/null 2>&1; then

@@ -4,15 +4,18 @@ import { resolve } from "node:path";
 import { App } from "./App.mjs";
 import { Home } from "./Home.mjs";
 import { RepoPicker } from "./RepoPicker.mjs";
+import { GATES } from "../engine.mjs";
+import { agentTag, iconSp } from "../identity.mjs";
 
 const h = React.createElement;
 const TICKET = /^[A-Z][A-Z0-9]+-\d+$/;
 
-export const HELP_TEXT = `Type a ticket key to start or continue it:  PROJ-123  [--quick] [--fresh] [--no-review] [--repo <path>]
+export const HELP_TEXT = `Type a ticket key to start or continue it:  PROJ-123  [--quick] [--fresh] [--no-review] [--no-test] [--repo <path>]
 /repos                 show the folders searched for repos
 /repos add <folder>    search another folder      /repos remove <folder>   stop searching a folder
 /repo <path>           use this repo for the next new ticket (skips the picker)   /repo  clear it
 /forget <TICKET>       remove a ticket from this list (doesn't change the repo)
+/cleanup <TICKET>      🧹 clean up a ticket whose PR has been merged (or closed)
 /check                 check the agents and skills are installed
 /voice                 spoken updates on/off
 /quit                  leave Jarvis (progress is saved)`;
@@ -28,12 +31,17 @@ export function parseTicketCommand(text) {
     quick: words.includes("--quick"),
     fresh: words.includes("--fresh"),
     review: words.includes("--no-review") ? false : undefined,
+    test: words.includes("--no-test") ? false : undefined,
     repo: repoAt > 0 ? words[repoAt + 1] : undefined,
   };
 }
 
-// Would opening this saved state make the AI do work? (No when it's waiting at a checkpoint or finished.)
-const wouldRun = (state, fresh) => fresh || !state || (!state.gate && state.phase !== "done");
+// Would opening this saved state make the AI do work? (No at a checkpoint, or once the PR is published.)
+const QUIET_PHASES = new Set(["done", "awaiting-merge", "awaiting-review", "merged", "closed", "cleaned"]);
+const wouldRun = (state, fresh) => fresh || !state || (!state.gate && !QUIET_PHASES.has(state.phase));
+// Published tickets that Jarvis checks in the background for a merge.
+const WATCHED = new Set(["done", "awaiting-merge"]);
+const MERGE_CHECK_MS = 3 * 60_000;
 
 /**
  * The Jarvis app: home screen, repo picker and one screen per ticket. Only one ticket works at a time.
@@ -59,7 +67,7 @@ export function Root({ cwd, engines, services, initial, onQuit }) {
     const onState = () => bump();
     const onPermission = (prompt) => {
       services.notifyPermission?.(prompt);
-      setNotice(`⚠️ ${ticket} needs your permission: ${prompt.text}. Open ${ticket} to answer.`);
+      setNotice(`⚠️ ${ticket}: ${prompt.agent ? agentTag(prompt.agent) : "the AI"} needs your permission: ${prompt.text}. Open ${ticket} to answer.`);
     };
     engine.on("state", onState);
     engine.on("permission", onPermission);
@@ -75,12 +83,28 @@ export function Root({ cwd, engines, services, initial, onQuit }) {
     }
     services.recordRun(ticket, repo);
     setNextRepo(null);
-    const engine = services.createEngine({ ticket, repo, quick: opts.quick, fresh: opts.fresh, review: opts.review });
+    const engine = services.createEngine({ ticket, repo, quick: opts.quick, fresh: opts.fresh, review: opts.review, test: opts.test });
     engines.set(ticket, engine);
     attach(engine);
     setNotice(null);
     setScreen({ name: "ticket", ticket });
     engine.start().catch((e) => setNotice(`⚠️ ${ticket}: ${e.message}`));
+    return engine;
+  };
+
+  /** 🧹 Clean up a merged (or closed) ticket: open it, check the PR, and run the clean-up if it's finished. */
+  const cleanupTicket = async (ticket) => {
+    if (!engines.get(ticket)) {
+      const repo = services.resolveRepo({ ticket, cwd });
+      if (!repo) return setNotice(`${ticket} isn't in the list.`);
+      launch(ticket, repo);
+    }
+    const engine = engines.get(ticket);
+    if (!engine) return;
+    setScreen({ name: "ticket", ticket });
+    if (engine.state.gate !== GATES.cleanup) await engine.checkMerge();
+    if (engine.state.gate !== GATES.cleanup) return setNotice(`${ticket}: its PR isn't merged or closed yet, so there's nothing to clean up.`);
+    await engine.cleanUp();
   };
 
   const openTicket = (ticket, opts = {}) => {
@@ -131,6 +155,11 @@ export function Root({ cwd, engines, services, initial, onQuit }) {
         setNextRepo(path);
         return setNotice(`The next new ticket will use ${path}.`);
       }
+      case "/cleanup": {
+        const ticket = arg.toUpperCase();
+        if (!TICKET.test(ticket)) return setNotice("Usage: /cleanup <TICKET>");
+        return cleanupTicket(ticket).catch((e) => setNotice(`⚠️ ${ticket}: ${e.message}`));
+      }
       case "/forget": {
         const ticket = arg.toUpperCase();
         if (!TICKET.test(ticket)) return setNotice("Usage: /forget <TICKET>");
@@ -158,6 +187,28 @@ export function Root({ cwd, engines, services, initial, onQuit }) {
     if (initial?.ticket) openTicket(initial.ticket, initial);
     return () => { for (const off of detachers.current.values()) off(); };
   }, []);
+
+  // 🔀 While the home screen is showing, look for published PRs that have been merged (now, then every few minutes).
+  useEffect(() => {
+    if (screen.name !== "home") return undefined;
+    let cancelled = false;
+    const check = async () => {
+      const merged = [];
+      for (const run of services.listRuns({ extraRepo: cwd })) {
+        if (cancelled || !WATCHED.has(run.phase) || run.gate) continue;
+        const engine = engines.get(run.ticket);
+        const after = engine ? (await engine.checkMerge(), engine.state) : await services.refreshPr?.(run);
+        if (after?.gate === GATES.cleanup) merged.push(run.ticket);
+      }
+      if (!cancelled && merged.length) {
+        setNotice(`${iconSp("merged")}${merged.join(", ")} merged. Open ${merged.length > 1 ? "them" : "it"} or type /cleanup ${merged[0]} to ${iconSp("cleanup")}clean up.`);
+        bump();
+      }
+    };
+    check().catch(() => {});
+    const timer = setInterval(() => check().catch(() => {}), MERGE_CHECK_MS);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [screen.name]);
 
   const runs = useMemo(() => {
     if (screen.name !== "home") return [];
